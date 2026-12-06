@@ -1,0 +1,384 @@
+openapi: 3.1.1
+info:
+  title: CLOUDMESH REST API
+  version: 0.1.0
+  description: |
+    Local-development, read-only Kubernetes collection API. The API uses a
+    server-managed session cookie. OIDC tokens are never exposed to browser
+    JavaScript. Unauthenticated HTTP status and WWW-Authenticate challenge
+    behavior are intentionally deferred; the default Problem Details response
+    documents the body shape without selecting either.
+servers:
+  - url: /
+security:
+  - sessionCookie: []
+tags:
+  - name: Namespaces
+  - name: Workloads
+paths:
+  /api/namespaces:
+    get:
+      operationId: listNamespaces
+      tags: [Namespaces]
+      summary: List visible namespace names
+      description: |
+        Returns only configured namespace candidates that currently exist.
+        Namespace-name visibility does not grant workload access. The server
+        reads the authoritative mapping configuration for this request, lists
+        Kubernetes Namespaces, and intersects the results before constructing
+        the response. If the authenticated principal has no visible namespace
+        candidates, the response is an empty collection. Filtering occurs
+        before the public page boundary; nextPageToken is returned only when
+        another visible namespace exists.
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/PageToken'
+      responses:
+        '200':
+          description: A page of visible namespace summaries.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NamespaceCollection'
+        default:
+          $ref: '#/components/responses/Problem'
+
+  /api/namespaces/{namespace}/pods:
+    get:
+      operationId: listPods
+      tags: [Workloads]
+      summary: List Pods in an authorized namespace
+      description: |
+        Requires a current workload grant for the requested namespace. Session,
+        cluster, mapping-source, and namespace authorization checks complete
+        before the Kubernetes adapter is called. The checks are repeated for
+        every page.
+      parameters:
+        - $ref: '#/components/parameters/Namespace'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/PageToken'
+      responses:
+        '200':
+          description: A page of Pod summaries.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PodCollection'
+        default:
+          $ref: '#/components/responses/Problem'
+
+  /api/namespaces/{namespace}/deployments:
+    get:
+      operationId: listDeployments
+      tags: [Workloads]
+      summary: List Deployments in an authorized namespace
+      description: |
+        Requires a current workload grant for the requested namespace. Session,
+        cluster, mapping-source, and namespace authorization checks complete
+        before the Kubernetes adapter is called. The checks are repeated for
+        every page.
+      parameters:
+        - $ref: '#/components/parameters/Namespace'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/PageToken'
+      responses:
+        '200':
+          description: A page of Deployment summaries.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeploymentCollection'
+        default:
+          $ref: '#/components/responses/Problem'
+
+  /api/namespaces/{namespace}/services:
+    get:
+      operationId: listServices
+      tags: [Workloads]
+      summary: List Services in an authorized namespace
+      description: |
+        Requires a current workload grant for the requested namespace. Session,
+        cluster, mapping-source, and namespace authorization checks complete
+        before the Kubernetes adapter is called. The checks are repeated for
+        every page.
+      parameters:
+        - $ref: '#/components/parameters/Namespace'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/PageToken'
+      responses:
+        '200':
+          description: A page of Service summaries.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServiceCollection'
+        default:
+          $ref: '#/components/responses/Problem'
+
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: __Host-cloudmesh_session
+      description: |
+        Opaque server-managed session identifier only. The cookie MUST be
+        Secure, HttpOnly, SameSite=Lax, host-only, and Path=/. This
+        OpenAPI cookie security declaration documents transport; it is not an
+        HTTP authentication challenge. Client-presented Bearer tokens are not
+        accepted.
+  parameters:
+    Namespace:
+      name: namespace
+      in: path
+      required: true
+      description: Kubernetes namespace name; identifies the requested scope but grants no access.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 63
+        pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+    Limit:
+      name: limit
+      in: query
+      required: false
+      description: Maximum number of items in this page. Values above 200 are rejected.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 200
+        default: 50
+    PageToken:
+      name: pageToken
+      in: query
+      required: false
+      description: |
+        Opaque CLOUDMESH cursor returned as nextPageToken. The approved initial
+        local design encodes the cursor as exactly 43 unpadded base64url characters. Its
+        maximum lifetime is 10 minutes; an underlying Kubernetes continuation
+        may expire sooner. It is bound to the authenticated principal,
+        configured cluster, resource, namespace, effective query, and limit,
+        and is not an authorization credential. Authorization is re-evaluated
+        for each page. Repeated, unsupported, or conflicting parameters are
+        rejected; OpenAPI describes allowed parameter names while raw HTTP
+        parsing enforces duplicate-key rejection.
+      schema:
+        type: string
+        minLength: 43
+        maxLength: 43
+        pattern: '^[A-Za-z0-9_-]{43}$'
+  responses:
+    Problem:
+      description: |
+        Sanitized RFC 9457 Problem Details response for an operation failure.
+        The unauthenticated HTTP status and WWW-Authenticate challenge are
+        deferred; this default response does not select either.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+  schemas:
+    NamespaceCollection:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/NamespaceSummary'
+        nextPageToken:
+          type: string
+          minLength: 43
+          maxLength: 43
+          pattern: '^[A-Za-z0-9_-]{43}$'
+          description: Opaque cursor; omitted when there is no next page.
+    PodCollection:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/PodSummary'
+        nextPageToken:
+          type: string
+          minLength: 43
+          maxLength: 43
+          pattern: '^[A-Za-z0-9_-]{43}$'
+          description: Opaque cursor; omitted when there is no next page.
+    DeploymentCollection:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/DeploymentSummary'
+        nextPageToken:
+          type: string
+          minLength: 43
+          maxLength: 43
+          pattern: '^[A-Za-z0-9_-]{43}$'
+          description: Opaque cursor; omitted when there is no next page.
+    ServiceCollection:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ServiceSummary'
+        nextPageToken:
+          type: string
+          minLength: 43
+          maxLength: 43
+          pattern: '^[A-Za-z0-9_-]{43}$'
+          description: Opaque cursor; omitted when there is no next page.
+    NamespaceSummary:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 63
+          pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+          description: Kubernetes metadata.name, after namespace visibility filtering.
+    PodSummary:
+      type: object
+      additionalProperties: false
+      required: [name, namespace, phase, readyContainers, totalContainers]
+      properties:
+        name:
+          type: string
+          minLength: 1
+        namespace:
+          type: string
+          minLength: 1
+          maxLength: 63
+          pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+        phase:
+          type: string
+          enum: [Pending, Running, Succeeded, Failed, Unknown]
+          description: Unknown is used when phase is absent or not recognized.
+        readyContainers:
+          type: integer
+          minimum: 0
+          description: Ready regular containers; init and ephemeral containers are excluded.
+        totalContainers:
+          type: integer
+          minimum: 0
+          description: Regular containers declared in the Pod spec.
+    DeploymentSummary:
+      type: object
+      additionalProperties: false
+      required: [name, namespace, desiredReplicas, readyReplicas, availableReplicas, updatedReplicas]
+      properties:
+        name:
+          type: string
+          minLength: 1
+        namespace:
+          type: string
+          minLength: 1
+          maxLength: 63
+          pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+        desiredReplicas:
+          type: integer
+          minimum: 0
+          description: spec.replicas; Kubernetes default of 1 is applied when omitted.
+        readyReplicas:
+          type: integer
+          minimum: 0
+          description: status.readyReplicas; zero is used when status is absent.
+        availableReplicas:
+          type: integer
+          minimum: 0
+          description: status.availableReplicas; zero is used when status is absent.
+        updatedReplicas:
+          type: integer
+          minimum: 0
+          description: status.updatedReplicas; zero is used when status is absent.
+    ServiceSummary:
+      type: object
+      additionalProperties: false
+      required: [name, namespace, type, ports]
+      properties:
+        name:
+          type: string
+          minLength: 1
+        namespace:
+          type: string
+          minLength: 1
+          maxLength: 63
+          pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+        type:
+          type: string
+          enum: [ClusterIP, NodePort, LoadBalancer, ExternalName, Other]
+          description: Other is used for an unrecognized service type.
+        ports:
+          type: array
+          items:
+            $ref: '#/components/schemas/ServicePortSummary'
+    ServicePortSummary:
+      type: object
+      additionalProperties: false
+      required: [port, protocol]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          description: Omitted when the Kubernetes port name is empty.
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        protocol:
+          type: string
+          enum: [TCP, UDP, SCTP]
+          description: Kubernetes default TCP is applied when protocol is omitted.
+    ProblemDetails:
+      type: object
+      description: RFC 9457 Problem Details with a stable CLOUDMESH code.
+      additionalProperties: false
+      required: [type, title, code]
+      properties:
+        type:
+          type: string
+          format: uri-reference
+          pattern: '^urn:cloudmesh:problem:[a-z0-9-]+$'
+          description: Stable URI exactly equal to urn:cloudmesh:problem:{code}.
+        title:
+          type: string
+          description: Short, sanitized summary of the problem type.
+        status:
+          type: integer
+          minimum: 100
+          maximum: 599
+          description: If present, MUST equal the actual HTTP response status.
+        detail:
+          type: string
+          description: Optional sanitized occurrence detail; no diagnostics or secrets.
+        instance:
+          type: string
+          format: uri-reference
+          description: Optional occurrence identifier.
+        code:
+          type: string
+          enum:
+            - session-invalid
+            - session-store-unavailable
+            - authorization-denied
+            - authorization-source-unavailable
+            - kubernetes-permission-denied
+            - kubernetes-credentials-rejected
+            - upstream-timeout
+            - cluster-unavailable
+            - invalid-request
+            - invalid-page-token
+            - internal-error
+          description: Stable machine-readable CLOUDMESH problem identifier.

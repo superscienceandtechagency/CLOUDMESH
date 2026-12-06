@@ -1,0 +1,9 @@
+version: 1
+entries:
+  - issuer: "https://localhost:<KEYCLOAK_PORT>/realms/cloudmesh-local"
+    subject: "synthetic-user-subject"
+    visibleNamespaces:
+      - "team-a"
+      - "team-b"
+    workloadNamespaces:
+      - "team-a"

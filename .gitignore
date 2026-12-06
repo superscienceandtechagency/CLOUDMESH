@@ -1,0 +1,23 @@
+# Node.js dependencies and frontend build output
+/frontend/node_modules/
+/frontend/dist/
+/frontend/.vite/
+npm-debug.log*
+
+# Go build and test output
+/backend/bin/
+/backend/*.test
+/backend/coverage.out
+/backend/*.prof
+
+# Local environment files; keep examples shareable
+.env
+.env.*
+!.env.example
+
+# OS and editor temporary files
+.DS_Store
+Thumbs.db
+*~
+*.swp
+*.swo
