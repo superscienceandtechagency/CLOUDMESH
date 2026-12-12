@@ -2,8 +2,12 @@ package oidc
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -17,11 +21,12 @@ import (
 var ErrInvalidToken = errors.New("invalid OIDC ID token")
 
 type Provider struct {
-	issuer    string
-	clientID  string
-	verifier  *gooidc.IDTokenVerifier
-	oauth     *oauth2.Config
-	clockSkew time.Duration
+	issuer     string
+	clientID   string
+	verifier   *gooidc.IDTokenVerifier
+	oauth      *oauth2.Config
+	httpClient *http.Client
+	clockSkew  time.Duration
 }
 
 type boundedKeySet struct {
@@ -35,6 +40,37 @@ type boundedKeySet struct {
 
 func newBoundedKeySet(ctx context.Context, jwksURL string, maxAge time.Duration) *boundedKeySet {
 	return &boundedKeySet{ctx: ctx, jwksURL: jwksURL, maxAge: maxAge, expires: time.Now().Add(-time.Second)}
+}
+
+func newOIDCHTTPClient(caFile string) (*http.Client, error) {
+	if caFile == "" {
+		return nil, nil
+	}
+	roots, err := x509.SystemCertPool()
+	if err != nil || roots == nil {
+		return nil, errors.New("OIDC CA bundle unavailable")
+	}
+	caBundle, err := os.ReadFile(caFile)
+	if err != nil || !roots.AppendCertsFromPEM(caBundle) {
+		return nil, errors.New("OIDC CA bundle unavailable")
+	}
+	defaultTransport, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return nil, errors.New("OIDC HTTP transport unavailable")
+	}
+	transport := defaultTransport.Clone()
+	tlsConfig := transport.TLSClientConfig
+	if tlsConfig == nil {
+		tlsConfig = &tls.Config{}
+	} else {
+		tlsConfig = tlsConfig.Clone()
+	}
+	tlsConfig.RootCAs = roots
+	if tlsConfig.MinVersion < tls.VersionTLS12 {
+		tlsConfig.MinVersion = tls.VersionTLS12
+	}
+	transport.TLSClientConfig = tlsConfig
+	return &http.Client{Transport: transport}, nil
 }
 
 func (k *boundedKeySet) VerifySignature(ctx context.Context, jwt string) ([]byte, error) {
@@ -53,12 +89,20 @@ type Claims struct {
 	Audience        interface{} `json:"aud"`
 	AuthorizedParty string      `json:"azp"`
 	Nonce           string      `json:"nonce"`
-	IssuedAt        int64       `json:"iat"`
+	IssuedAt        *int64      `json:"iat"`
 	NotBefore       int64       `json:"nbf"`
 }
 
 func NewProvider(ctx context.Context, cfg config.Config) (*Provider, error) {
-	provider, err := gooidc.NewProvider(ctx, cfg.OIDCIssuer)
+	httpClient, err := newOIDCHTTPClient(cfg.OIDCCAFile)
+	if err != nil {
+		return nil, err
+	}
+	providerContext := ctx
+	if httpClient != nil {
+		providerContext = context.WithValue(ctx, oauth2.HTTPClient, httpClient)
+	}
+	provider, err := gooidc.NewProvider(providerContext, cfg.OIDCIssuer)
 	if err != nil {
 		return nil, fmt.Errorf("OIDC discovery failed")
 	}
@@ -79,13 +123,13 @@ func NewProvider(ctx context.Context, cfg config.Config) (*Provider, error) {
 		Endpoint:     oauth2.Endpoint{AuthURL: provider.Endpoint().AuthURL, TokenURL: provider.Endpoint().TokenURL, AuthStyle: oauth2.AuthStyleInHeader},
 		Scopes:       []string{"openid"},
 	}
-	keySet := newBoundedKeySet(ctx, metadata.JWKSURL, cfg.JWKSCacheMaxAge)
+	keySet := newBoundedKeySet(providerContext, metadata.JWKSURL, cfg.JWKSCacheMaxAge)
 	verifier := gooidc.NewVerifier(cfg.OIDCIssuer, keySet, &gooidc.Config{
 		ClientID:             config.ClientID,
 		SupportedSigningAlgs: cfg.OIDCAlgorithms,
 		Now:                  func() time.Time { return time.Now().UTC().Add(-cfg.ClockSkew) },
 	})
-	return &Provider{issuer: cfg.OIDCIssuer, clientID: config.ClientID, verifier: verifier, oauth: oauthCfg, clockSkew: cfg.ClockSkew}, nil
+	return &Provider{issuer: cfg.OIDCIssuer, clientID: config.ClientID, verifier: verifier, oauth: oauthCfg, httpClient: httpClient, clockSkew: cfg.ClockSkew}, nil
 }
 
 func (p *Provider) AuthCodeURL(state, nonce, challenge string) string {
@@ -93,7 +137,13 @@ func (p *Provider) AuthCodeURL(state, nonce, challenge string) string {
 }
 
 func (p *Provider) Exchange(ctx context.Context, code, nonce, verifier string) (string, Claims, error) {
-	token, err := p.oauth.Exchange(ctx, code)
+	if verifier == "" {
+		return "", Claims{}, errors.New("OIDC code exchange failed")
+	}
+	if p.httpClient != nil {
+		ctx = context.WithValue(ctx, oauth2.HTTPClient, p.httpClient)
+	}
+	token, err := p.oauth.Exchange(ctx, code, oauth2.VerifierOption(verifier))
 	if err != nil {
 		return "", Claims{}, errors.New("OIDC code exchange failed")
 	}
@@ -126,7 +176,7 @@ func (p *Provider) validateClaims(claims Claims, nonce, subject string) error {
 	if claims.AuthorizedParty != "" && claims.AuthorizedParty != p.clientID {
 		return ErrInvalidToken
 	}
-	if claims.IssuedAt != 0 && claims.IssuedAt > time.Now().UTC().Add(p.clockSkew).Unix() {
+	if claims.IssuedAt == nil || *claims.IssuedAt > time.Now().UTC().Add(p.clockSkew).Unix() {
 		return ErrInvalidToken
 	}
 	if claims.NotBefore != 0 && claims.NotBefore > time.Now().UTC().Add(p.clockSkew).Unix() {
@@ -135,7 +185,24 @@ func (p *Provider) validateClaims(claims Claims, nonce, subject string) error {
 	if !audienceContains(claims.Audience, p.clientID) {
 		return ErrInvalidToken
 	}
+	if audienceCount(claims.Audience) > 1 && claims.AuthorizedParty != p.clientID {
+		return ErrInvalidToken
+	}
 	return nil
+}
+
+func audienceCount(audience interface{}) int {
+	switch v := audience.(type) {
+	case string:
+		if v != "" {
+			return 1
+		}
+	case []interface{}:
+		return len(v)
+	case []string:
+		return len(v)
+	}
+	return 0
 }
 
 func audienceContains(audience interface{}, clientID string) bool {

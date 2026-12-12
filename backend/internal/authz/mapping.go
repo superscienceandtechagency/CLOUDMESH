@@ -66,6 +66,16 @@ func (p *FileMappingProvider) Load(ctx context.Context) (Mapping, error) {
 	if p == nil || p.Path == "" {
 		return Mapping{}, ErrSourceUnavailable
 	}
+	info, err := os.Lstat(p.Path)
+	if err != nil {
+		return Mapping{}, ErrSourceUnavailable
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return Mapping{}, ErrSourceUnavailable
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return Mapping{}, ErrSourceUnavailable
+	}
 	data, err := os.ReadFile(p.Path)
 	if err != nil {
 		return Mapping{}, ErrSourceUnavailable

@@ -2,6 +2,11 @@ package k8s
 
 type NamespaceSummary struct{ Name string }
 
+type NamespacePage struct {
+	Items            []NamespaceSummary
+	NextContinuation string
+}
+
 type PodSummary struct {
 	Name            string
 	Namespace       string

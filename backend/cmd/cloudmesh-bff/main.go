@@ -38,12 +38,12 @@ func main() {
 	logger := logging.New(cfg.LogLevel)
 	mappingProvider := &authz.FileMappingProvider{Path: cfg.AuthorizationMappingFile, ConfiguredIssuer: cfg.OIDCIssuer}
 	authorizer := &authz.ConcreteAuthorizer{Provider: mappingProvider}
-	var namespaceAdapter k8spkg.Adapter
-	if os.Getenv("CLOUDMESH_KUBECONFIG") != "" || os.Getenv("CLOUDMESH_KUBE_CONTEXT") != "" || os.Getenv("CLOUDMESH_KUBE_CLUSTER_ID") != "" {
-		kubeConfig, err := k8spkg.ConfigFromEnvironment()
-		if err == nil {
-			namespaceAdapter, _ = k8spkg.NewAdapter(kubeConfig)
-		}
+	if _, err := mappingProvider.Load(ctx); err != nil {
+		log.Fatalf("authorization mapping rejected")
+	}
+	namespaceAdapter, err := initializeKubernetesAdapter()
+	if err != nil {
+		log.Fatalf("Kubernetes initialization failed")
 	}
 	server := httpapi.New(cfg, provider, sessions, transactions, logger, httpapi.AuthorizationDependencies{Authorizer: authorizer, Adapter: namespaceAdapter})
 
@@ -58,12 +58,36 @@ func main() {
 
 	go func() {
 		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
-		defer cancel()
-		_ = httpServer.Shutdown(shutdownCtx)
+		if err := shutdownHTTPServer(ctx, httpServer, cfg.ShutdownTimeout); err != nil {
+			log.Printf("HTTPS server shutdown fallback: sanitized operational failure")
+		}
 	}()
 
 	if err := httpServer.ListenAndServeTLS(cfg.HTTPSTLSCert, cfg.HTTPSTLSKey); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("HTTPS server stopped")
 	}
+}
+
+func shutdownHTTPServer(_ context.Context, server *http.Server, timeout time.Duration) error {
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	err := server.Shutdown(shutdownCtx)
+	if err != nil {
+		_ = server.Close()
+		return err
+	}
+	return nil
+}
+
+func initializeKubernetesAdapter() (k8spkg.Adapter, error) {
+	if os.Getenv("CLOUDMESH_KUBECONFIG") == "" &&
+		os.Getenv("CLOUDMESH_KUBE_CONTEXT") == "" &&
+		os.Getenv("CLOUDMESH_KUBE_CLUSTER_ID") == "" {
+		return nil, nil
+	}
+	kubeConfig, err := k8spkg.ConfigFromEnvironment()
+	if err != nil {
+		return nil, err
+	}
+	return k8spkg.NewAdapter(kubeConfig)
 }

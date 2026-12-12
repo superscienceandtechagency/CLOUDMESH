@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,6 +30,40 @@ func (fakeProvider) Exchange(ctx context.Context, code, nonce, verifier string) 
 	return "subject-1", oidc.Claims{Issuer: "https://localhost:8443/realms/cloudmesh-local", Subject: "subject-1", Audience: "cloudmesh-bff-local", Nonce: nonce}, nil
 }
 
+type failingFakeProvider struct{}
+
+func (failingFakeProvider) AuthCodeURL(state, nonce, challenge string) string {
+	return "https://localhost:8443/realms/cloudmesh-local/protocol/openid-connect/auth"
+}
+
+func (failingFakeProvider) Exchange(ctx context.Context, code, nonce, verifier string) (string, oidc.Claims, error) {
+	return "", oidc.Claims{}, oidc.ErrInvalidToken
+}
+
+type recordingProvider struct {
+	challenges map[string]string
+	nonces     map[string]string
+	verifiers  []string
+	usedNonces []string
+}
+
+func (p *recordingProvider) AuthCodeURL(state, nonce, challenge string) string {
+	if p.challenges == nil {
+		p.challenges = make(map[string]string)
+		p.nonces = make(map[string]string)
+	}
+	p.challenges[state] = challenge
+	p.nonces[state] = nonce
+	query := url.Values{"state": {state}, "code_challenge": {challenge}}
+	return "https://localhost:8443/realms/cloudmesh-local/protocol/openid-connect/auth?" + query.Encode()
+}
+
+func (p *recordingProvider) Exchange(_ context.Context, _ string, nonce, verifier string) (string, oidc.Claims, error) {
+	p.verifiers = append(p.verifiers, verifier)
+	p.usedNonces = append(p.usedNonces, nonce)
+	return "subject-1", oidc.Claims{Issuer: "https://localhost:8443/realms/cloudmesh-local", Subject: "subject-1", Audience: "cloudmesh-bff-local", Nonce: nonce}, nil
+}
+
 type fakeAdapter struct {
 	namespaceCalls             int
 	podCalls                   int
@@ -44,12 +79,24 @@ type fakeAdapter struct {
 	podNamespaces              []string
 	podLimits                  []int
 	podContinuations           []string
+	namespacePages             map[string]k8spkg.NamespacePage
+	namespacePageErrors        map[string]error
+	namespaceLimits            []int
+	namespaceContinuations     []string
 	err                        error
 }
 
-func (f *fakeAdapter) ListNamespaces(context.Context) ([]k8spkg.NamespaceSummary, error) {
+func (f *fakeAdapter) ListNamespacePage(_ context.Context, limit int, continuation string) (k8spkg.NamespacePage, error) {
 	f.namespaceCalls++
-	return f.namespaces, f.err
+	f.namespaceLimits = append(f.namespaceLimits, limit)
+	f.namespaceContinuations = append(f.namespaceContinuations, continuation)
+	if err, ok := f.namespacePageErrors[continuation]; ok {
+		return k8spkg.NamespacePage{}, err
+	}
+	if page, ok := f.namespacePages[continuation]; ok {
+		return page, nil
+	}
+	return k8spkg.NamespacePage{Items: f.namespaces}, f.err
 }
 
 func (f *fakeAdapter) ListPods(_ context.Context, namespace string, limit int, continuation string) (k8spkg.PodPage, error) {
@@ -719,10 +766,9 @@ func TestInvalidOriginRejected(t *testing.T) {
 
 func TestLoginAndCallbackCreateSecureSession(t *testing.T) {
 	s := testServer(t)
-	tx, err := s.transactions.Create(context.Background(), s.cfg.AppOrigin, "login-binding")
-	if err != nil {
-		t.Fatal(err)
-	}
+	s.cfg.SessionAbsoluteTimeout = 90 * time.Minute
+	provider := &recordingProvider{}
+	s.provider = provider
 
 	loginReq := httptest.NewRequest(http.MethodGet, "/auth/login", nil)
 	loginResp := httptest.NewRecorder()
@@ -732,6 +778,15 @@ func TestLoginAndCallbackCreateSecureSession(t *testing.T) {
 	}
 	if loginResp.Header().Get("Location") == "" {
 		t.Fatal("login did not redirect")
+	}
+	loginURL, err := url.Parse(loginResp.Header().Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := loginURL.Query().Get("state")
+	challenge := loginURL.Query().Get("code_challenge")
+	if state == "" || challenge == "" {
+		t.Fatal("login redirect omitted the transaction state or PKCE challenge")
 	}
 	var loginCookie *http.Cookie
 	for _, c := range loginResp.Result().Cookies() {
@@ -746,8 +801,8 @@ func TestLoginAndCallbackCreateSecureSession(t *testing.T) {
 		t.Fatal("pre-auth cookie attributes unsafe")
 	}
 
-	callbackReq := httptest.NewRequest(http.MethodGet, "/auth/oidc/callback?state="+tx.State+"&code=test-code", nil)
-	callbackReq.AddCookie(&http.Cookie{Name: preAuthCookieName, Value: "login-binding"})
+	callbackReq := httptest.NewRequest(http.MethodGet, "/auth/oidc/callback?state="+url.QueryEscape(state)+"&code=test-code", nil)
+	callbackReq.AddCookie(loginCookie)
 	callbackResp := httptest.NewRecorder()
 	s.Handler().ServeHTTP(callbackResp, callbackReq)
 	if callbackResp.Code != http.StatusFound {
@@ -767,6 +822,106 @@ func TestLoginAndCallbackCreateSecureSession(t *testing.T) {
 	}
 	if sessionCookie.SameSite != http.SameSiteLaxMode {
 		t.Fatal("session cookie SameSite not Lax")
+	}
+	if sessionCookie.MaxAge != int(s.cfg.SessionAbsoluteTimeout.Seconds()) {
+		t.Fatalf("session cookie MaxAge = %d, want %d", sessionCookie.MaxAge, int(s.cfg.SessionAbsoluteTimeout.Seconds()))
+	}
+	if len(provider.verifiers) != 1 || oidc.PKCEChallenge(provider.verifiers[0]) != challenge {
+		t.Fatal("callback did not use the verifier bound to its login transaction")
+	}
+
+	if provider.usedNonces[0] != provider.nonces[state] {
+		t.Fatal("callback did not use the nonce bound to its login transaction")
+	}
+	if strings.Contains(loginResp.Header().Get("Location"), provider.verifiers[0]) || sessionCookie.Value == provider.verifiers[0] {
+		t.Fatal("PKCE verifier was exposed to the browser")
+	}
+}
+
+func TestKubernetesNotFoundAndRateLimitUseStableProblemDetails(t *testing.T) {
+	tests := []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantCode   string
+	}{
+		{"not-found", &k8spkg.AdapterError{Kind: k8spkg.NotFound, Err: errors.New("missing")}, http.StatusNotFound, "not-found"},
+		{"rate-limited", &k8spkg.AdapterError{Kind: k8spkg.RateLimited, Err: errors.New("slow down")}, http.StatusTooManyRequests, "rate-limited"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			adapter := &fakeAdapter{err: test.err}
+			s, _ := testServerWithAdapter(t, adapter, "")
+			id, _, err := s.sessions.Create(context.Background(), sessionpkg.Principal{Issuer: s.cfg.OIDCIssuer, Subject: "subject-1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodGet, "/api/namespaces", nil)
+			req.AddCookie(&http.Cookie{Name: config.SessionCookieName, Value: id})
+			resp := httptest.NewRecorder()
+			s.Handler().ServeHTTP(resp, req)
+			if resp.Code != test.wantStatus || !strings.Contains(resp.Body.String(), `"code":"`+test.wantCode+`"`) {
+				t.Fatalf("got %d body=%s, want status %d and code %q", resp.Code, resp.Body.String(), test.wantStatus, test.wantCode)
+			}
+		})
+	}
+}
+
+func TestConcurrentLoginTransactionsKeepPKCEVerifiersSeparate(t *testing.T) {
+	s := testServer(t)
+	provider := &recordingProvider{}
+	s.provider = provider
+	type login struct {
+		state     string
+		challenge string
+		cookie    *http.Cookie
+	}
+	logins := make([]login, 0, 2)
+	for range 2 {
+		resp := httptest.NewRecorder()
+		s.Handler().ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/auth/login", nil))
+		if resp.Code != http.StatusFound {
+			t.Fatalf("login got %d", resp.Code)
+		}
+		location, err := url.Parse(resp.Header().Get("Location"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cookie *http.Cookie
+		for _, candidate := range resp.Result().Cookies() {
+			if candidate.Name == preAuthCookieName {
+				cookie = candidate
+			}
+		}
+		if cookie == nil {
+			t.Fatal("pre-auth cookie missing")
+		}
+		logins = append(logins, login{
+			state:     location.Query().Get("state"),
+			challenge: location.Query().Get("code_challenge"),
+			cookie:    cookie,
+		})
+	}
+	if logins[0].state == logins[1].state || logins[0].challenge == logins[1].challenge {
+		t.Fatal("separate login transactions reused state or PKCE challenge")
+	}
+
+	for _, current := range logins {
+		req := httptest.NewRequest(http.MethodGet, "/auth/oidc/callback?state="+url.QueryEscape(current.state)+"&code=test-code", nil)
+		req.AddCookie(current.cookie)
+		resp := httptest.NewRecorder()
+		s.Handler().ServeHTTP(resp, req)
+		if resp.Code != http.StatusFound {
+			t.Fatalf("callback got %d body=%s", resp.Code, resp.Body.String())
+		}
+	}
+	if len(provider.verifiers) != len(logins) {
+		t.Fatalf("got %d token exchanges for %d login transactions", len(provider.verifiers), len(logins))
+	}
+	for i, current := range logins {
+		if oidc.PKCEChallenge(provider.verifiers[i]) != current.challenge {
+			t.Fatalf("login transaction %d used another transaction's PKCE verifier", i+1)
+		}
 	}
 }
 
@@ -805,5 +960,563 @@ func TestCorrelationAndNoRedirect(t *testing.T) {
 	}
 	if resp.Header().Get("Location") != "" {
 		t.Fatal("API redirected")
+	}
+}
+
+func TestSharedNamespaceRequiresIndependentWorkloadGrant(t *testing.T) {
+	mapping := `version: 1
+entries:
+  - issuer: "https://localhost:8443/realms/cloudmesh-local"
+    subject: "subject-a"
+    visibleNamespaces: [team-a]
+    workloadNamespaces: [team-a]
+  - issuer: "https://localhost:8443/realms/cloudmesh-local"
+    subject: "subject-b"
+    visibleNamespaces: [team-a]
+    workloadNamespaces: []
+`
+	adapter := &fakeAdapter{pods: []k8spkg.PodSummary{{Name: "pod-a", Namespace: "team-a", Phase: "Running"}}}
+	s, adapter := testServerWithAdapter(t, adapter, mapping)
+
+	idA, _, err := s.sessions.Create(context.Background(), sessionpkg.Principal{Issuer: s.cfg.OIDCIssuer, Subject: "subject-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/namespaces/team-a/pods", nil)
+	req.AddCookie(&http.Cookie{Name: config.SessionCookieName, Value: idA})
+	resp := httptest.NewRecorder()
+	s.Handler().ServeHTTP(resp, req)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("shared namespace workload grant denied: %d body=%s", resp.Code, resp.Body.String())
+	}
+
+	idB, _, err := s.sessions.Create(context.Background(), sessionpkg.Principal{Issuer: s.cfg.OIDCIssuer, Subject: "subject-b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{
+		"/api/namespaces/team-a/pods",
+		"/api/namespaces/team-a/deployments",
+		"/api/namespaces/team-a/services",
+	} {
+		req = httptest.NewRequest(http.MethodGet, target, nil)
+		req.AddCookie(&http.Cookie{Name: config.SessionCookieName, Value: idB})
+		resp = httptest.NewRecorder()
+		s.Handler().ServeHTTP(resp, req)
+		if resp.Code != http.StatusForbidden {
+			t.Fatalf("%s got %d body=%s", target, resp.Code, resp.Body.String())
+		}
+	}
+	if adapter.podCalls != 1 || adapter.deploymentCalls != 0 || adapter.serviceCalls != 0 {
+		t.Fatalf("shared namespace inheritance occurred: pods=%d deployments=%d services=%d", adapter.podCalls, adapter.deploymentCalls, adapter.serviceCalls)
+	}
+}
+
+func TestWorkloadCursorCannotCrossPrincipalsOrSessions(t *testing.T) {
+	mapping := `version: 1
+entries:
+  - issuer: "https://localhost:8443/realms/cloudmesh-local"
+    subject: "subject-a"
+    visibleNamespaces: [team-a]
+    workloadNamespaces: [team-a]
+  - issuer: "https://localhost:8443/realms/cloudmesh-local"
+    subject: "subject-b"
+    visibleNamespaces: [team-a]
+    workloadNamespaces: [team-a]
+`
+	adapter := &fakeAdapter{
+		pods:                []k8spkg.PodSummary{{Name: "pod-a", Namespace: "team-a", Phase: "Running"}},
+		nextPodContinuation: "kubernetes-continuation",
+	}
+	s, _ := testServerWithAdapter(t, adapter, mapping)
+
+	idA, _, err := s.sessions.Create(context.Background(), sessionpkg.Principal{Issuer: s.cfg.OIDCIssuer, Subject: "subject-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/namespaces/team-a/pods?limit=25", nil)
+	req.AddCookie(&http.Cookie{Name: config.SessionCookieName, Value: idA})
+	resp := httptest.NewRecorder()
+	s.Handler().ServeHTTP(resp, req)
+	var first map[string]any
+	if err := json.Unmarshal(resp.Body.Bytes(), &first); err != nil {
+		t.Fatal(err)
+	}
+	token, ok := first["nextPageToken"].(string)
+	if !ok {
+		t.Fatal("pod cursor missing")
+	}
+
+	idB, _, err := s.sessions.Create(context.Background(), sessionpkg.Principal{Issuer: s.cfg.OIDCIssuer, Subject: "subject-b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/namespaces/team-a/pods?limit=25&pageToken="+token, nil)
+	req.AddCookie(&http.Cookie{Name: config.SessionCookieName, Value: idB})
+	resp = httptest.NewRecorder()
+	s.Handler().ServeHTTP(resp, req)
+	if resp.Code != http.StatusBadRequest || !strings.Contains(resp.Body.String(), `"code":"invalid-page-token"`) {
+		t.Fatalf("cross-principal cursor accepted: %d body=%s", resp.Code, resp.Body.String())
+	}
+
+	idA2, _, err := s.sessions.Create(context.Background(), sessionpkg.Principal{Issuer: s.cfg.OIDCIssuer, Subject: "subject-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/namespaces/team-a/pods?limit=25&pageToken="+token, nil)
+	req.AddCookie(&http.Cookie{Name: config.SessionCookieName, Value: idA2})
+	resp = httptest.NewRecorder()
+	s.Handler().ServeHTTP(resp, req)
+	if resp.Code != http.StatusBadRequest || !strings.Contains(resp.Body.String(), `"code":"invalid-page-token"`) {
+		t.Fatalf("cross-session cursor accepted: %d body=%s", resp.Code, resp.Body.String())
+	}
+}
+
+func TestMappingRemovalPreventsWorkloadContinuation(t *testing.T) {
+	mapping := `version: 1
+entries:
+  - issuer: "https://localhost:8443/realms/cloudmesh-local"
+    subject: "subject-1"
+    visibleNamespaces: [team-a]
+    workloadNamespaces: [team-a]
+`
+	adapter := &fakeAdapter{
+		pods:                []k8spkg.PodSummary{{Name: "pod-a", Namespace: "team-a", Phase: "Running"}},
+		nextPodContinuation: "kubernetes-continuation",
+	}
+	s, adapter := testServerWithAdapter(t, adapter, mapping)
+	id, _, err := s.sessions.Create(context.Background(), sessionpkg.Principal{Issuer: s.cfg.OIDCIssuer, Subject: "subject-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/namespaces/team-a/pods?limit=25", nil)
+	req.AddCookie(&http.Cookie{Name: config.SessionCookieName, Value: id})
+	resp := httptest.NewRecorder()
+	s.Handler().ServeHTTP(resp, req)
+	var first map[string]any
+	if err := json.Unmarshal(resp.Body.Bytes(), &first); err != nil {
+		t.Fatal(err)
+	}
+	token, ok := first["nextPageToken"].(string)
+	if !ok {
+		t.Fatal("pod cursor missing")
+	}
+
+	concrete, ok := s.authorizer.(*authz.ConcreteAuthorizer)
+	if !ok {
+		t.Fatal("test server authorizer is not concrete")
+	}
+	provider, ok := concrete.Provider.(*authz.FileMappingProvider)
+	if !ok {
+		t.Fatal("mapping provider is not file provider")
+	}
+	if err := os.WriteFile(provider.Path, []byte(`version: 1
+entries:
+  - issuer: "https://localhost:8443/realms/cloudmesh-local"
+    subject: "subject-1"
+    visibleNamespaces: [team-a]
+    workloadNamespaces: []
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/namespaces/team-a/pods?limit=25&pageToken="+token, nil)
+	req.AddCookie(&http.Cookie{Name: config.SessionCookieName, Value: id})
+	resp = httptest.NewRecorder()
+	s.Handler().ServeHTTP(resp, req)
+	if resp.Code != http.StatusForbidden || !strings.Contains(resp.Body.String(), `"code":"authorization-denied"`) {
+		t.Fatalf("revoked continuation succeeded: %d body=%s", resp.Code, resp.Body.String())
+	}
+	if adapter.podCalls != 1 {
+		t.Fatalf("revoked continuation called adapter: pod calls=%d", adapter.podCalls)
+	}
+
+	if err := os.Remove(provider.Path); err != nil {
+		t.Fatal(err)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/namespaces/team-a/pods", nil)
+	req.AddCookie(&http.Cookie{Name: config.SessionCookieName, Value: id})
+	resp = httptest.NewRecorder()
+	s.Handler().ServeHTTP(resp, req)
+	if resp.Code != http.StatusServiceUnavailable || !strings.Contains(resp.Body.String(), `"code":"authorization-source-unavailable"`) {
+		t.Fatalf("mapping removal did not fail closed: %d body=%s", resp.Code, resp.Body.String())
+	}
+	if adapter.podCalls != 1 {
+		t.Fatalf("removed mapping called adapter: pod calls=%d", adapter.podCalls)
+	}
+}
+
+func TestNamespacePaginationReturnsContinuationAndNextPage(t *testing.T) {
+	mapping := `version: 1
+entries:
+  - issuer: "https://localhost:8443/realms/cloudmesh-local"
+    subject: "subject-1"
+    visibleNamespaces: [team-a, team-b]
+    workloadNamespaces: [team-a, team-b]
+`
+	s, adapter := testServerWithAdapter(t, &fakeAdapter{namespaces: []k8spkg.NamespaceSummary{{Name: "team-a"}, {Name: "team-b"}}}, mapping)
+	id, _, err := s.sessions.Create(context.Background(), sessionpkg.Principal{Issuer: s.cfg.OIDCIssuer, Subject: "subject-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	type namespacePage struct {
+		Items         []struct{ Name string } `json:"items"`
+		NextPageToken string                  `json:"nextPageToken"`
+	}
+
+	firstReq := httptest.NewRequest(http.MethodGet, "/api/namespaces?limit=1", nil)
+	firstReq.AddCookie(&http.Cookie{Name: config.SessionCookieName, Value: id})
+	firstResp := httptest.NewRecorder()
+	s.Handler().ServeHTTP(firstResp, firstReq)
+	if firstResp.Code != http.StatusOK {
+		t.Fatalf("first namespace page got %d body=%s", firstResp.Code, firstResp.Body.String())
+	}
+	var first namespacePage
+	if err := json.Unmarshal(firstResp.Body.Bytes(), &first); err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Items) != 1 || first.Items[0].Name != "team-a" || len(first.NextPageToken) != 43 {
+		t.Fatalf("unexpected first namespace page: %+v", first)
+	}
+	if strings.Contains(firstResp.Body.String(), "kubernetes") || strings.Contains(firstResp.Body.String(), "team-b") {
+		t.Fatal("namespace response exposed cursor state or the next item")
+	}
+
+	secondReq := httptest.NewRequest(http.MethodGet, "/api/namespaces?limit=1&pageToken="+url.QueryEscape(first.NextPageToken), nil)
+	secondReq.AddCookie(&http.Cookie{Name: config.SessionCookieName, Value: id})
+	secondResp := httptest.NewRecorder()
+	s.Handler().ServeHTTP(secondResp, secondReq)
+	if secondResp.Code != http.StatusOK {
+		t.Fatalf("second namespace page got %d body=%s", secondResp.Code, secondResp.Body.String())
+	}
+	var second namespacePage
+	if err := json.Unmarshal(secondResp.Body.Bytes(), &second); err != nil {
+		t.Fatal(err)
+	}
+	if len(second.Items) != 1 || second.Items[0].Name != "team-b" || second.NextPageToken != "" {
+		t.Fatalf("unexpected second namespace page: %+v", second)
+	}
+	if adapter.namespaceCalls != 2 {
+		t.Fatalf("namespace adapter calls = %d, want 2", adapter.namespaceCalls)
+	}
+}
+
+func TestNamespacePaginationFiltersAcrossKubernetesPages(t *testing.T) {
+	mapping := `version: 1
+entries:
+  - issuer: "https://localhost:8443/realms/cloudmesh-local"
+    subject: "subject-1"
+    visibleNamespaces: [team-a, team-b]
+    workloadNamespaces: [team-a, team-b]
+`
+	adapter := &fakeAdapter{
+		namespacePages: map[string]k8spkg.NamespacePage{
+			"":                {Items: []k8spkg.NamespaceSummary{{Name: "hidden-a"}, {Name: "team-a"}}, NextContinuation: "upstream-page-1"},
+			"upstream-page-1": {Items: []k8spkg.NamespaceSummary{{Name: "hidden-b"}, {Name: "team-b"}}, NextContinuation: "upstream-page-2"},
+			"upstream-page-2": {Items: []k8spkg.NamespaceSummary{{Name: "hidden-c"}}},
+		},
+	}
+	s, adapter := testServerWithAdapter(t, adapter, mapping)
+	id, _, err := s.sessions.Create(context.Background(), sessionpkg.Principal{Issuer: s.cfg.OIDCIssuer, Subject: "subject-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstReq := httptest.NewRequest(http.MethodGet, "/api/namespaces?limit=1", nil)
+	firstReq.AddCookie(&http.Cookie{Name: config.SessionCookieName, Value: id})
+	firstResp := httptest.NewRecorder()
+	s.Handler().ServeHTTP(firstResp, firstReq)
+	if firstResp.Code != http.StatusOK {
+		t.Fatalf("first page got %d body=%s", firstResp.Code, firstResp.Body.String())
+	}
+	var first struct {
+		Items         []struct{ Name string } `json:"items"`
+		NextPageToken string                  `json:"nextPageToken"`
+	}
+	if err := json.Unmarshal(firstResp.Body.Bytes(), &first); err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Items) != 1 || first.Items[0].Name != "team-a" || first.NextPageToken == "" {
+		t.Fatalf("unexpected first page: %+v", first)
+	}
+	if adapter.namespaceContinuations[0] != "" || adapter.namespaceContinuations[1] != "upstream-page-1" {
+		t.Fatalf("upstream namespace continuation order = %#v", adapter.namespaceContinuations)
+	}
+	if strings.Contains(firstResp.Body.String(), "hidden") || strings.Contains(firstResp.Body.String(), "upstream-page") {
+		t.Fatal("hidden namespace or Kubernetes continuation was disclosed")
+	}
+
+	secondReq := httptest.NewRequest(http.MethodGet, "/api/namespaces?limit=1&pageToken="+url.QueryEscape(first.NextPageToken), nil)
+	secondReq.AddCookie(&http.Cookie{Name: config.SessionCookieName, Value: id})
+	secondResp := httptest.NewRecorder()
+	s.Handler().ServeHTTP(secondResp, secondReq)
+	if secondResp.Code != http.StatusOK {
+		t.Fatalf("second page got %d body=%s", secondResp.Code, secondResp.Body.String())
+	}
+	var second struct {
+		Items []struct{ Name string } `json:"items"`
+	}
+	if err := json.Unmarshal(secondResp.Body.Bytes(), &second); err != nil {
+		t.Fatal(err)
+	}
+	if len(second.Items) != 1 || second.Items[0].Name != "team-b" {
+		t.Fatalf("unexpected second page: %+v", second)
+	}
+	if adapter.namespaceContinuations[2] != "upstream-page-1" {
+		t.Fatalf("cursor resumed from a raw next-page token: %#v", adapter.namespaceContinuations)
+	}
+}
+
+func TestNamespaceCursorRejectsCrossPrincipalAndVisibilityChanges(t *testing.T) {
+	mapping := `version: 1
+entries:
+  - issuer: "https://localhost:8443/realms/cloudmesh-local"
+    subject: "subject-1"
+    visibleNamespaces: [team-a, team-b]
+    workloadNamespaces: [team-a, team-b]
+`
+	s, adapter := testServerWithAdapter(t, &fakeAdapter{namespaces: []k8spkg.NamespaceSummary{{Name: "team-a"}, {Name: "team-b"}}}, mapping)
+	firstID, _, err := s.sessions.Create(context.Background(), sessionpkg.Principal{Issuer: s.cfg.OIDCIssuer, Subject: "subject-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstReq := httptest.NewRequest(http.MethodGet, "/api/namespaces?limit=1", nil)
+	firstReq.AddCookie(&http.Cookie{Name: config.SessionCookieName, Value: firstID})
+	firstResp := httptest.NewRecorder()
+	s.Handler().ServeHTTP(firstResp, firstReq)
+	var first struct {
+		NextPageToken string `json:"nextPageToken"`
+	}
+	if err := json.Unmarshal(firstResp.Body.Bytes(), &first); err != nil {
+		t.Fatal(err)
+	}
+	if firstResp.Code != http.StatusOK || first.NextPageToken == "" {
+		t.Fatalf("first page did not issue a continuation: %d body=%s", firstResp.Code, firstResp.Body.String())
+	}
+	callsAfterFirstPage := adapter.namespaceCalls
+
+	secondID, _, err := s.sessions.Create(context.Background(), sessionpkg.Principal{Issuer: s.cfg.OIDCIssuer, Subject: "subject-2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	crossPrincipalReq := httptest.NewRequest(http.MethodGet, "/api/namespaces?limit=1&pageToken="+url.QueryEscape(first.NextPageToken), nil)
+	crossPrincipalReq.AddCookie(&http.Cookie{Name: config.SessionCookieName, Value: secondID})
+	crossPrincipalResp := httptest.NewRecorder()
+	s.Handler().ServeHTTP(crossPrincipalResp, crossPrincipalReq)
+	if crossPrincipalResp.Code != http.StatusBadRequest || !strings.Contains(crossPrincipalResp.Body.String(), `"code":"invalid-page-token"`) {
+		t.Fatalf("cross-principal cursor got %d body=%s", crossPrincipalResp.Code, crossPrincipalResp.Body.String())
+	}
+	if adapter.namespaceCalls != callsAfterFirstPage {
+		t.Fatal("cross-principal cursor invoked the Kubernetes adapter")
+	}
+
+	provider := s.authorizer.(*authz.ConcreteAuthorizer).Provider.(*authz.FileMappingProvider)
+	updatedMapping := `version: 1
+entries:
+  - issuer: "https://localhost:8443/realms/cloudmesh-local"
+    subject: "subject-1"
+    visibleNamespaces:
+      - team-b
+    workloadNamespaces:
+      - team-b
+`
+	if err := os.WriteFile(provider.Path, []byte(updatedMapping), 0600); err != nil {
+		t.Fatal(err)
+	}
+	changedScopeReq := httptest.NewRequest(http.MethodGet, "/api/namespaces?limit=1&pageToken="+url.QueryEscape(first.NextPageToken), nil)
+	changedScopeReq.AddCookie(&http.Cookie{Name: config.SessionCookieName, Value: firstID})
+	changedScopeResp := httptest.NewRecorder()
+	s.Handler().ServeHTTP(changedScopeResp, changedScopeReq)
+	if changedScopeResp.Code != http.StatusBadRequest || !strings.Contains(changedScopeResp.Body.String(), `"code":"invalid-page-token"`) {
+		t.Fatalf("cursor after visibility change got %d body=%s", changedScopeResp.Code, changedScopeResp.Body.String())
+	}
+	if adapter.namespaceCalls != callsAfterFirstPage {
+		t.Fatal("cursor with a changed visibility scope invoked the Kubernetes adapter")
+	}
+}
+
+func TestNamespacePaginationUpstreamContinuationFailureIsNotEmptySuccess(t *testing.T) {
+	adapter := &fakeAdapter{
+		namespacePages: map[string]k8spkg.NamespacePage{
+			"": {Items: []k8spkg.NamespaceSummary{{Name: "team-a"}}, NextContinuation: "upstream-continuation"},
+		},
+		namespacePageErrors: map[string]error{
+			"upstream-continuation": &k8spkg.AdapterError{Kind: k8spkg.Unavailable, Err: errors.New("sensitive upstream detail")},
+		},
+	}
+	s, adapter := testServerWithAdapter(t, adapter, "")
+	id, _, err := s.sessions.Create(context.Background(), sessionpkg.Principal{Issuer: s.cfg.OIDCIssuer, Subject: "subject-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/namespaces?limit=1", nil)
+	req.AddCookie(&http.Cookie{Name: config.SessionCookieName, Value: id})
+	resp := httptest.NewRecorder()
+	s.Handler().ServeHTTP(resp, req)
+	if resp.Code != http.StatusServiceUnavailable || !strings.Contains(resp.Body.String(), `"code":"cluster-unavailable"`) {
+		t.Fatalf("upstream continuation failure got %d body=%s", resp.Code, resp.Body.String())
+	}
+	if strings.Contains(resp.Body.String(), "sensitive upstream detail") {
+		t.Fatal("upstream diagnostic leaked in namespace pagination error")
+	}
+	if adapter.namespaceCalls != 2 {
+		t.Fatalf("namespace adapter calls = %d, want initial and continuation requests", adapter.namespaceCalls)
+	}
+}
+
+func TestExpiredKubernetesNamespaceContinuationReturnsInvalidPageToken(t *testing.T) {
+	adapter := &fakeAdapter{
+		namespacePages: map[string]k8spkg.NamespacePage{
+			"": {Items: []k8spkg.NamespaceSummary{{Name: "team-a"}}, NextContinuation: "expired-upstream-continuation"},
+		},
+		namespacePageErrors: map[string]error{
+			"expired-upstream-continuation": &k8spkg.AdapterError{Kind: k8spkg.InvalidPageToken, Err: errors.New("expired")},
+		},
+	}
+	s, adapter := testServerWithAdapter(t, adapter, "")
+	id, _, err := s.sessions.Create(context.Background(), sessionpkg.Principal{Issuer: s.cfg.OIDCIssuer, Subject: "subject-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/namespaces?limit=1", nil)
+	req.AddCookie(&http.Cookie{Name: config.SessionCookieName, Value: id})
+	resp := httptest.NewRecorder()
+	s.Handler().ServeHTTP(resp, req)
+	if resp.Code != http.StatusBadRequest || !strings.Contains(resp.Body.String(), `"code":"invalid-page-token"`) {
+		t.Fatalf("expired upstream continuation got %d body=%s", resp.Code, resp.Body.String())
+	}
+	if adapter.namespaceCalls != 2 {
+		t.Fatalf("namespace adapter calls = %d, want initial and continuation requests", adapter.namespaceCalls)
+	}
+}
+func TestCSRFEndpointCacheHeaders(t *testing.T) {
+	s := testServer(t)
+	id, _, err := s.sessions.Create(context.Background(), sessionpkg.Principal{Issuer: s.cfg.OIDCIssuer, Subject: "subject-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/auth/csrf", nil)
+	req.AddCookie(&http.Cookie{Name: config.SessionCookieName, Value: id})
+	resp := httptest.NewRecorder()
+	s.Handler().ServeHTTP(resp, req)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("CSRF endpoint got %d body=%s", resp.Code, resp.Body.String())
+	}
+	if got := resp.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
+	}
+	if got := resp.Header().Get("Pragma"); got != "no-cache" {
+		t.Fatalf("Pragma = %q, want no-cache", got)
+	}
+	if got := resp.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
+	}
+}
+
+func TestCallbackReplayAndMalformedParameters(t *testing.T) {
+	s, _ := testServerWithAdapter(t, &fakeAdapter{}, "")
+	tx, err := s.transactions.Create(context.Background(), s.cfg.AppOrigin, "login-binding")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, target := range []string{
+		"/auth/oidc/callback",
+		"/auth/oidc/callback?state=" + tx.State,
+		"/auth/oidc/callback?code=test-code",
+		"/auth/oidc/callback?state=" + tx.State + "&state=duplicate&code=test-code",
+		"/auth/oidc/callback?state=" + tx.State + "&code=test-code&code=duplicate",
+	} {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.AddCookie(&http.Cookie{Name: preAuthCookieName, Value: "login-binding"})
+		resp := httptest.NewRecorder()
+		s.Handler().ServeHTTP(resp, req)
+		if resp.Code != http.StatusBadRequest {
+			t.Fatalf("%s got %d body=%s", target, resp.Code, resp.Body.String())
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/auth/oidc/callback?state="+tx.State+"&code=test-code", nil)
+	req.AddCookie(&http.Cookie{Name: preAuthCookieName, Value: "login-binding"})
+	resp := httptest.NewRecorder()
+	s.Handler().ServeHTTP(resp, req)
+	if resp.Code != http.StatusFound {
+		t.Fatalf("first callback got %d body=%s", resp.Code, resp.Body.String())
+	}
+
+	replayReq := httptest.NewRequest(http.MethodGet, "/auth/oidc/callback?state="+tx.State+"&code=test-code", nil)
+	replayReq.AddCookie(&http.Cookie{Name: preAuthCookieName, Value: "login-binding"})
+	replayResp := httptest.NewRecorder()
+	s.Handler().ServeHTTP(replayResp, replayReq)
+	if replayResp.Code != http.StatusBadRequest {
+		t.Fatalf("replayed callback got %d body=%s", replayResp.Code, replayResp.Body.String())
+	}
+	if s.sessions.Len() != 1 {
+		t.Fatalf("callback replay changed session count: %d", s.sessions.Len())
+	}
+}
+
+func TestCallbackProviderFailureCreatesNoSession(t *testing.T) {
+	s, _ := testServerWithAdapter(t, &fakeAdapter{}, "")
+	s.provider = failingFakeProvider{}
+	tx, err := s.transactions.Create(context.Background(), s.cfg.AppOrigin, "login-binding")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/auth/oidc/callback?state="+tx.State+"&code=test-code", nil)
+	req.AddCookie(&http.Cookie{Name: preAuthCookieName, Value: "login-binding"})
+	resp := httptest.NewRecorder()
+	s.Handler().ServeHTTP(resp, req)
+	if resp.Code != http.StatusUnauthorized {
+		t.Fatalf("provider failure got %d body=%s", resp.Code, resp.Body.String())
+	}
+	if s.sessions.Len() != 0 {
+		t.Fatalf("provider failure created %d sessions", s.sessions.Len())
+	}
+}
+
+func TestReadyFailsWhenDependenciesAreUnavailable(t *testing.T) {
+	cfg := config.Config{Mode: "test", HTTPAddr: "127.0.0.1:8080", AppOrigin: "https://localhost:8443", OIDCIssuer: "https://localhost:8443/realms/cloudmesh-local"}
+	sessions := sessionpkg.NewStore(time.Hour, 8*time.Hour, cfg.OIDCIssuer)
+	transactions := oidc.NewTransactionStore(time.Minute)
+	s := New(cfg, fakeProvider{}, sessions, transactions, logging.New("error"))
+	req := httptest.NewRequest(http.MethodGet, "/health/ready", nil)
+	resp := httptest.NewRecorder()
+	s.Handler().ServeHTTP(resp, req)
+	if resp.Code != http.StatusServiceUnavailable {
+		t.Fatalf("readiness got %d body=%s", resp.Code, resp.Body.String())
+	}
+	if !strings.Contains(resp.Body.String(), `"status":"not_ready"`) {
+		t.Fatalf("unexpected readiness body: %s", resp.Body.String())
+	}
+}
+
+func TestFourRoutesReportKubernetesUpstreamFailure(t *testing.T) {
+	adapter := &fakeAdapter{err: &k8spkg.AdapterError{Kind: k8spkg.Unavailable, Err: errors.New("cluster unavailable")}}
+	s, adapter := testServerWithAdapter(t, adapter, "")
+	id, _, err := s.sessions.Create(context.Background(), sessionpkg.Principal{Issuer: s.cfg.OIDCIssuer, Subject: "subject-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{
+		"/api/namespaces",
+		"/api/namespaces/team-a/pods",
+		"/api/namespaces/team-a/deployments",
+		"/api/namespaces/team-a/services",
+	} {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.AddCookie(&http.Cookie{Name: config.SessionCookieName, Value: id})
+		resp := httptest.NewRecorder()
+		s.Handler().ServeHTTP(resp, req)
+		if resp.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s got %d body=%s", target, resp.Code, resp.Body.String())
+		}
+		if !strings.Contains(resp.Body.String(), `"code":"cluster-unavailable"`) {
+			t.Fatalf("%s wrong Problem Details: %s", target, resp.Body.String())
+		}
+	}
+	if adapter.namespaceCalls != 1 || adapter.podCalls != 1 || adapter.deploymentCalls != 1 || adapter.serviceCalls != 1 {
+		t.Fatalf("unexpected adapter calls: namespaces=%d pods=%d deployments=%d services=%d",
+			adapter.namespaceCalls, adapter.podCalls, adapter.deploymentCalls, adapter.serviceCalls)
 	}
 }

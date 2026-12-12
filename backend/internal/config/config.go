@@ -23,6 +23,7 @@ type Config struct {
 	AppOrigin                string
 	KubeClusterID            string
 	OIDCIssuer               string
+	OIDCCAFile               string
 	OIDCClientSecret         string
 	OIDCCallbackURL          string
 	OIDCPostLogoutURL        string
@@ -47,6 +48,7 @@ func Load() (Config, error) {
 		AppOrigin:                os.Getenv("CLOUDMESH_APP_ORIGIN"),
 		KubeClusterID:            os.Getenv("CLOUDMESH_KUBE_CLUSTER_ID"),
 		OIDCIssuer:               os.Getenv("CLOUDMESH_OIDC_ISSUER"),
+		OIDCCAFile:               os.Getenv("CLOUDMESH_OIDC_CA_FILE"),
 		OIDCClientSecret:         os.Getenv("CLOUDMESH_OIDC_CLIENT_SECRET"),
 		OIDCCallbackURL:          os.Getenv("CLOUDMESH_OIDC_CALLBACK_URL"),
 		OIDCPostLogoutURL:        os.Getenv("CLOUDMESH_OIDC_POST_LOGOUT_URL"),
@@ -104,6 +106,9 @@ func (c Config) Validate() error {
 	}
 	if err := requireHTTPSLocalURL("CLOUDMESH_OIDC_ISSUER", c.OIDCIssuer); err != nil {
 		return err
+	}
+	if c.OIDCCAFile != "" && (!filepath.IsAbs(c.OIDCCAFile) || filepath.Clean(c.OIDCCAFile) != c.OIDCCAFile) {
+		return fmt.Errorf("CLOUDMESH_OIDC_CA_FILE must be a clean absolute path")
 	}
 	if c.OIDCClientSecret == "" {
 		return fmt.Errorf("CLOUDMESH_OIDC_CLIENT_SECRET is required")

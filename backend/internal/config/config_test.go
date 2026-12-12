@@ -72,3 +72,11 @@ func TestRejectsMissingOrRelativeAuthorizationMappingFile(t *testing.T) {
 		t.Fatal("relative authorization mapping file accepted")
 	}
 }
+
+func TestRejectsRelativeOIDCCABundlePath(t *testing.T) {
+	cfg := validConfig()
+	cfg.OIDCCAFile = "local-ca.pem"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("relative OIDC CA bundle path accepted")
+	}
+}

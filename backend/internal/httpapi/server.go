@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -84,6 +86,11 @@ func (s *Server) live(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	if s.authorizer == nil || s.namespaceAdapter == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"status":"not_ready"}`))
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(`{"status":"ready"}`))
 }
@@ -142,7 +149,7 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.SetCookie(w, &http.Cookie{Name: preAuthCookieName, Value: "", Path: "/", MaxAge: -1, Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode})
-	http.SetCookie(w, &http.Cookie{Name: config.SessionCookieName, Value: id, Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: int((8 * time.Hour).Seconds())})
+	http.SetCookie(w, &http.Cookie{Name: config.SessionCookieName, Value: id, Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: int(s.cfg.SessionAbsoluteTimeout.Seconds())})
 	_ = csrf
 	http.Redirect(w, r, s.cfg.AppOrigin+"/", http.StatusFound)
 }
@@ -162,6 +169,9 @@ func (s *Server) csrf(w http.ResponseWriter, r *http.Request) {
 		problem.Authentication(w, correlation(r))
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(`{"csrfToken":"` + string(record.CSRFSecret) + `"}`))
@@ -210,6 +220,12 @@ func (s *Server) writeKubernetesError(w http.ResponseWriter, r *http.Request, er
 		return
 	}
 	switch adapterErr.Kind {
+	case k8s.InvalidPageToken:
+		problem.Write(w, http.StatusBadRequest, "invalid-page-token", "Invalid page token", "The page token is invalid or expired.", correlation(r))
+	case k8s.NotFound:
+		problem.Write(w, http.StatusNotFound, "not-found", "Resource not found", "The requested resource was not found.", correlation(r))
+	case k8s.RateLimited:
+		problem.Write(w, http.StatusTooManyRequests, "rate-limited", "Kubernetes request rate limited", "The Kubernetes dependency is temporarily rate limiting requests.", correlation(r))
 	case k8s.PermissionDenied:
 		problem.Write(w, http.StatusForbidden, "kubernetes-permission-denied", "Kubernetes permission denied", "The Kubernetes identity is not permitted to complete the operation.", correlation(r))
 	case k8s.UnauthorizedCredential:
@@ -235,10 +251,6 @@ func (s *Server) namespaces(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if raw := q.Get("pageToken"); raw != "" {
-		problem.Write(w, http.StatusBadRequest, "invalid-page-token", "Pagination unavailable", "Page continuation is not implemented in this phase.", correlation(r))
-		return
-	}
 	limit := 50
 	if raw := q.Get("limit"); raw != "" {
 		parsed, err := strconv.Atoi(raw)
@@ -252,6 +264,12 @@ func (s *Server) namespaces(w http.ResponseWriter, r *http.Request) {
 	principalValue := r.Context().Value(principalContextKey{})
 	principal, ok := principalValue.(sessionpkg.Principal)
 	if !ok || !principal.Valid() {
+		problem.Authentication(w, correlation(r))
+		return
+	}
+	sessionIDValue := r.Context().Value(sessionIDContextKey{})
+	sessionID, ok := sessionIDValue.(string)
+	if !ok || sessionID == "" {
 		problem.Authentication(w, correlation(r))
 		return
 	}
@@ -269,6 +287,32 @@ func (s *Server) namespaces(w http.ResponseWriter, r *http.Request) {
 	for _, name := range visible {
 		visibleSet[name] = struct{}{}
 	}
+	visibilityScope := namespaceVisibilityFingerprint(visible)
+	continuation := ""
+	skipVisible := 0
+	rawToken := q.Get("pageToken")
+	if rawToken != "" {
+		if len(rawToken) != 43 {
+			problem.Write(w, http.StatusBadRequest, "invalid-page-token", "Invalid page token", "The page token is invalid or expired.", correlation(r))
+			return
+		}
+		record, exists := s.cursors.Resolve(rawToken)
+		if !exists ||
+			record.Principal != principal ||
+			record.SessionID != sessionID ||
+			record.ClusterID != s.cfg.KubeClusterID ||
+			record.Resource != "namespaces" ||
+			record.Namespace != "" ||
+			record.Limit != limit ||
+			record.VisibilityScope != visibilityScope ||
+			record.NamespaceSkip < 0 ||
+			record.NamespaceSkip > 200 {
+			problem.Write(w, http.StatusBadRequest, "invalid-page-token", "Invalid page token", "The page token is invalid or expired.", correlation(r))
+			return
+		}
+		continuation = record.KubernetesContinuation
+		skipVisible = record.NamespaceSkip
+	}
 	if len(visibleSet) == 0 {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
@@ -276,23 +320,75 @@ func (s *Server) namespaces(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	items, err := s.namespaceAdapter.ListNamespaces(r.Context())
-	if err != nil {
-		s.writeKubernetesError(w, r, err)
-		return
-	}
 	responseItems := make([]map[string]string, 0)
-	for _, item := range items {
-		if _, allowed := visibleSet[item.Name]; allowed {
-			responseItems = append(responseItems, map[string]string{"name": item.Name})
-			if len(responseItems) >= limit {
-				break
-			}
+	pageContinuation := continuation
+	firstPage := true
+	seenContinuations := make(map[string]struct{})
+	for {
+		if _, seen := seenContinuations[pageContinuation]; seen {
+			problem.Write(w, http.StatusServiceUnavailable, "cluster-unavailable", "Kubernetes unavailable", "The Kubernetes dependency returned an invalid continuation.", correlation(r))
+			return
 		}
+		seenContinuations[pageContinuation] = struct{}{}
+		page, err := s.namespaceAdapter.ListNamespacePage(r.Context(), 200, pageContinuation)
+		if err != nil {
+			s.writeKubernetesError(w, r, err)
+			return
+		}
+		visibleInPage := 0
+		for _, item := range page.Items {
+			if _, allowed := visibleSet[item.Name]; !allowed {
+				continue
+			}
+			visibleInPage++
+			if firstPage && visibleInPage <= skipVisible {
+				continue
+			}
+			if len(responseItems) == limit {
+				token, err := s.cursors.Create(r.Context(), cursorRecord{
+					Principal:              principal,
+					SessionID:              sessionID,
+					ClusterID:              s.cfg.KubeClusterID,
+					Resource:               "namespaces",
+					Limit:                  limit,
+					KubernetesContinuation: pageContinuation,
+					NamespaceSkip:          visibleInPage - 1,
+					VisibilityScope:        visibilityScope,
+				})
+				if err != nil {
+					problem.Write(w, http.StatusInternalServerError, "internal-error", "Internal server error", "The pagination state could not be created.", correlation(r))
+					return
+				}
+				writeNamespacePage(w, responseItems, token)
+				return
+			}
+			responseItems = append(responseItems, map[string]string{"name": item.Name})
+		}
+		if page.NextContinuation == "" {
+			break
+		}
+		pageContinuation = page.NextContinuation
+		firstPage = false
+		skipVisible = 0
+	}
+	writeNamespacePage(w, responseItems, "")
+}
+
+func namespaceVisibilityFingerprint(visible []string) string {
+	sorted := append([]string(nil), visible...)
+	sort.Strings(sorted)
+	fingerprint := sha256.Sum256([]byte(strings.Join(sorted, "\x00")))
+	return base64.RawURLEncoding.EncodeToString(fingerprint[:])
+}
+
+func writeNamespacePage(w http.ResponseWriter, items []map[string]string, nextPageToken string) {
+	response := map[string]any{"items": items}
+	if nextPageToken != "" {
+		response["nextPageToken"] = nextPageToken
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]any{"items": responseItems})
+	_ = json.NewEncoder(w).Encode(response)
 }
 
 type podDTO struct {

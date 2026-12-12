@@ -13,7 +13,7 @@ import (
 var namespacePattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
 
 type Adapter interface {
-	ListNamespaces(ctx context.Context) ([]NamespaceSummary, error)
+	ListNamespacePage(ctx context.Context, limit int, continuation string) (NamespacePage, error)
 	ListPods(ctx context.Context, namespace string, limit int, continuation string) (PodPage, error)
 	ListDeployments(ctx context.Context, namespace string, limit int, continuation string) (DeploymentPage, error)
 	ListServices(ctx context.Context, namespace string, limit int, continuation string) (ServicePage, error)
@@ -54,21 +54,24 @@ func validateNamespace(namespace string) error {
 	return nil
 }
 
-func (a *directAdapter) ListNamespaces(ctx context.Context) ([]NamespaceSummary, error) {
+func (a *directAdapter) ListNamespacePage(ctx context.Context, limit int, continuation string) (NamespacePage, error) {
+	if limit < 1 || limit > 200 {
+		return NamespacePage{}, &AdapterError{Kind: ConfigurationError, Err: fmt.Errorf("invalid Namespace page limit")}
+	}
 	requestCtx, cancel := a.withTimeout(ctx)
 	defer cancel()
 	if err := requestCtx.Err(); err != nil {
-		return nil, Sanitize(err)
+		return NamespacePage{}, Sanitize(err)
 	}
-	list, err := a.client.CoreV1().Namespaces().List(requestCtx, metav1.ListOptions{})
+	list, err := a.client.CoreV1().Namespaces().List(requestCtx, metav1.ListOptions{Limit: int64(limit), Continue: continuation})
 	if err != nil {
-		return nil, Sanitize(err)
+		return NamespacePage{}, Sanitize(err)
 	}
 	out := make([]NamespaceSummary, 0, len(list.Items))
 	for _, item := range list.Items {
 		out = append(out, mapNamespace(item))
 	}
-	return out, nil
+	return NamespacePage{Items: out, NextContinuation: list.Continue}, nil
 }
 
 func (a *directAdapter) ListPods(ctx context.Context, namespace string, limit int, continuation string) (PodPage, error) {

@@ -7,42 +7,90 @@ CLOUDMESH is a Kubernetes Management Platform for Super Science & Tech Agency.
 - Development, execution, and testing are local-only. Production deployment is out of scope.
 - The approved architecture is documented in [the Phase 1 architecture specification](docs/architecture/phase-1-architecture-specification.md).
 - The approved project roadmap contains exactly 16 phases.
-- The Phase 1 specification is currently untracked and must be reviewed and explicitly authorized for staging separately.
+- Frontend implementation, production deployment, database and distributed-session infrastructure remain out of scope.
 
 ## Local toolchain
 
-- The root `.nvmrc` records Node.js `24.21.0`.
 - The root `.go-version` records Go `1.27.4`; this file documents the selected toolchain target but does not select or activate it by itself.
-- On the currently audited WSL workstation, Node.js `v24.21.0` and its bundled npm `11.19.0` are available through the existing Linux nvm installation. The current WSL `PATH` resolves `npm` from the Windows installation (`npm 11.17.0`, paired with Node.js `v24.19.0`), rather than the Linux nvm installation (`Node.js v24.21.0` with bundled npm `11.19.0`). This mismatch has not been fixed.
 - Go `1.27.4` was verified with `GOTOOLCHAIN=go1.27.4 go version` on the audited workstation.
+- Node.js is not required by the current repository because no frontend package manifest exists.
 
 ## Development status
 
 The Phase 7 backend foundation and authentication/session design are implemented under `backend/`. Phase 9 namespace visibility and reusable workload authorization enforcement are implemented. The Phase 10 authorized Pod collection route and Phase 11 authorized Deployment and Service collection routes are implemented with sanitized summaries and process-local pagination. The PostgreSQL runtime and further workload detail or mutation handlers remain out of scope.
 
-Run the backend with:
+No React/TypeScript/Vite frontend source or package manifest currently exists.
+
+## Local backend workflow
+
+Prerequisites:
+
+- Go `1.27.4`;
+- OpenSSL for disposable local TLS;
+- Docker, kind, and kubectl only for optional disposable Keycloak/Kubernetes verification;
+- a local authorization mapping file;
+- local OIDC or Keycloak configuration for external authentication integration.
+
+Verify Go and shell scripts:
 
 ```sh
-GOTOOLCHAIN=go1.27.4 go run ./backend/cmd/cloudmesh-bff
+./scripts/check-local-go.sh
+bash -n scripts/*.sh
 ```
 
-Configure the placeholder values in `.env.example` through environment variables. Never place real OIDC client secrets or TLS private keys in repository files.
+Prepare disposable TLS files outside source control:
 
-Run tests with:
+```sh
+./scripts/prepare-local-tls.sh
+```
+
+Copy placeholders from `.env.example` and export them in the shell or a local ignored environment file. The test scripts require configuration but never print secret values.
+
+Check the exported environment and start the backend:
+
+```sh
+./scripts/check-local-env.sh
+./scripts/run-local-backend.sh
+```
+
+Stop the backend with `Ctrl-C` or `SIGTERM`.
+
+Run backend verification:
 
 ```sh
 GOTOOLCHAIN=go1.27.4 go test ./...
 GOTOOLCHAIN=go1.27.4 go test -race ./...
 GOTOOLCHAIN=go1.27.4 go vet ./...
+GOTOOLCHAIN=go1.27.4 go mod verify
+git diff --check
 ```
 
-Run tests with:
+## Optional disposable Keycloak workflow
+
+The Phase 15 Keycloak workflow uses a disposable HTTPS Keycloak container on `127.0.0.1:8444` and a synthetic realm/user:
 
 ```sh
-GOTOOLCHAIN=go1.27.4 go test ./...
-GOTOOLCHAIN=go1.27.4 go test -race ./...
-GOTOOLCHAIN=go1.27.4 go vet ./...
+./scripts/start-local-keycloak.sh
+./scripts/stop-local-keycloak.sh
+./scripts/cleanup-local-keycloak.sh --force
 ```
+
+The script does not print or persist client secrets into repository files. Secret and password files are written under the ignored `.local/cloudmesh-keycloak/` directory. OIDC discovery and code exchange use the configured explicit local CA bundle; verification does not disable TLS hostname or certificate validation.
+
+Live browser E2E verification is not claimed by the absence of a frontend.
+
+## Optional disposable Kubernetes workflow
+
+The Phase 15 kind workflow creates only a disposable cluster with restricted test identities:
+
+```sh
+./scripts/setup-local-kind.sh
+CLOUDMESH_RUN_REAL_K8S_TESTS=1 \
+GOTOOLCHAIN=go1.27.4 go test ./backend/internal/k8s -run TestRealClusterAdapter -v
+./scripts/cleanup-local-kind.sh --force
+```
+
+Do not run these scripts against a production or user-managed cluster. Cleanup deletes only the named disposable kind cluster and external kubeconfig path.
 
 ## Contribution expectations
 

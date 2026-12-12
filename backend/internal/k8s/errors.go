@@ -21,6 +21,7 @@ const (
 	Canceled               ErrorKind = "canceled"
 	Unavailable            ErrorKind = "cluster-unavailable"
 	RateLimited            ErrorKind = "rate-limited"
+	InvalidPageToken       ErrorKind = "invalid-page-token"
 	TLSValidation          ErrorKind = "tls-validation"
 	ConnectionFailure      ErrorKind = "connection-failure"
 	UnexpectedResponse     ErrorKind = "unexpected-response"
@@ -62,6 +63,9 @@ func Sanitize(err error) error {
 	}
 	if apierrors.IsTooManyRequests(err) {
 		return &AdapterError{Kind: RateLimited, Err: err}
+	}
+	if apierrors.IsResourceExpired(err) {
+		return &AdapterError{Kind: InvalidPageToken, Err: err}
 	}
 	if apierrors.IsServiceUnavailable(err) || apierrors.IsInternalError(err) {
 		return &AdapterError{Kind: Unavailable, Err: err}

@@ -25,9 +25,18 @@ func TestRealClusterAdapter(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	namespaces, err := adapter.ListNamespaces(ctx)
-	if err != nil {
-		t.Fatalf("namespace list failed: %v", err)
+	var namespaces []NamespaceSummary
+	continuation := ""
+	for {
+		page, err := adapter.ListNamespacePage(ctx, 200, continuation)
+		if err != nil {
+			t.Fatalf("namespace list failed: %v", err)
+		}
+		namespaces = append(namespaces, page.Items...)
+		if page.NextContinuation == "" {
+			break
+		}
+		continuation = page.NextContinuation
 	}
 	foundAllowed, foundDenied := false, false
 	for _, namespace := range namespaces {

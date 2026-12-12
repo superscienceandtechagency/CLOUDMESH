@@ -25,10 +25,11 @@ func TestCollectionReadsAndMapping(t *testing.T) {
 	)
 	adapter := newAdapterForTest(client, time.Second)
 
-	namespaces, err := adapter.ListNamespaces(context.Background())
+	namespacePage, err := adapter.ListNamespacePage(context.Background(), 50, "")
 	if err != nil {
 		t.Fatal(err)
 	}
+	namespaces := namespacePage.Items
 	if len(namespaces) != 1 || namespaces[0].Name != "team-a" {
 		t.Fatalf("unexpected namespaces: %#v", namespaces)
 	}
@@ -81,6 +82,33 @@ func TestPodPagePreservesUpstreamContinuation(t *testing.T) {
 	}
 }
 
+func TestNamespacePagePreservesUpstreamContinuation(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	client.PrependReactor("list", "namespaces", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, &corev1.NamespaceList{
+			ListMeta: metav1.ListMeta{Continue: "namespace-next"},
+			Items:    []corev1.Namespace{{ObjectMeta: metav1.ObjectMeta{Name: "team-a"}}},
+		}, nil
+	})
+	adapter := newAdapterForTest(client, time.Second)
+	page, err := adapter.ListNamespacePage(context.Background(), 25, "namespace-current")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 1 || page.Items[0].Name != "team-a" || page.NextContinuation != "namespace-next" {
+		t.Fatalf("unexpected namespace page: %#v", page)
+	}
+}
+
+func TestNamespacePageRejectsInvalidLimits(t *testing.T) {
+	adapter := newAdapterForTest(fake.NewSimpleClientset(), time.Second)
+	for _, limit := range []int{0, 201} {
+		if _, err := adapter.ListNamespacePage(context.Background(), limit, ""); err == nil {
+			t.Fatalf("invalid namespace page limit %d accepted", limit)
+		}
+	}
+}
+
 func TestDeploymentAndServicePagesPreserveContinuations(t *testing.T) {
 	client := fake.NewSimpleClientset()
 	client.PrependReactor("list", "deployments", func(ktesting.Action) (bool, runtime.Object, error) {
@@ -115,11 +143,11 @@ func TestDeploymentAndServicePagesPreserveContinuations(t *testing.T) {
 func TestGenuinelyEmptyCollections(t *testing.T) {
 	client := fake.NewSimpleClientset()
 	adapter := newAdapterForTest(client, time.Second)
-	items, err := adapter.ListNamespaces(context.Background())
+	page, err := adapter.ListNamespacePage(context.Background(), 50, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(items) != 0 {
+	if len(page.Items) != 0 {
 		t.Fatal("empty namespace collection became non-empty")
 	}
 	podPage, err := adapter.ListPods(context.Background(), "team-a", 50, "")
@@ -149,7 +177,7 @@ func TestCanceledContext(t *testing.T) {
 	adapter := newAdapterForTest(fake.NewSimpleClientset(), time.Second)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := adapter.ListNamespaces(ctx); err == nil {
+	if _, err := adapter.ListNamespacePage(ctx, 50, ""); err == nil {
 		t.Fatal("canceled context succeeded")
 	} else if typed, ok := err.(*AdapterError); !ok || typed.Kind != Canceled {
 		t.Fatalf("unexpected error: %#v", err)
@@ -162,7 +190,7 @@ func TestForbiddenAndUnauthorizedClassification(t *testing.T) {
 		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "namespaces"}, "", errors.New("denied"))
 	})
 	adapter := newAdapterForTest(client, time.Second)
-	if _, err := adapter.ListNamespaces(context.Background()); err == nil {
+	if _, err := adapter.ListNamespacePage(context.Background(), 50, ""); err == nil {
 		t.Fatal("forbidden succeeded")
 	} else if typed, ok := err.(*AdapterError); !ok || typed.Kind != PermissionDenied {
 		t.Fatalf("unexpected error: %#v", err)
@@ -196,5 +224,18 @@ func TestNotFoundRateLimitAndUnexpectedClassification(t *testing.T) {
 		} else if typed, ok := got.(*AdapterError); !ok || typed.Kind != test.kind {
 			t.Fatalf("%s: %#v", test.name, got)
 		}
+	}
+}
+
+func TestExpiredNamespaceContinuationIsClassified(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	client.PrependReactor("list", "namespaces", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewResourceExpired("continuation expired")
+	})
+	adapter := newAdapterForTest(client, time.Second)
+	if _, err := adapter.ListNamespacePage(context.Background(), 25, "expired-continuation"); err == nil {
+		t.Fatal("expired namespace continuation succeeded")
+	} else if typed, ok := err.(*AdapterError); !ok || typed.Kind != InvalidPageToken {
+		t.Fatalf("expired namespace continuation was not classified explicitly: %#v", err)
 	}
 }

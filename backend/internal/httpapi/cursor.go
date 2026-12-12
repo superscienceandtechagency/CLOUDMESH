@@ -18,6 +18,8 @@ type cursorRecord struct {
 	Namespace              string
 	Limit                  int
 	KubernetesContinuation string
+	NamespaceSkip          int
+	VisibilityScope        string
 	ExpiresAt              time.Time
 }
 
